@@ -65,7 +65,7 @@ public class RagfairPriceService(
 
     /// <summary>
     /// Replace base item price used for flea
-    /// Use handbook as a base price
+    /// Use handbook as a base price, prices set by mods are kept
     /// </summary>
     public void ReplaceFleaBasePrices()
     {
@@ -75,10 +75,21 @@ public class RagfairPriceService(
 
         foreach (var (itemTpl, handbookPrice) in StaticPrices)
         {
-            // Get new price to use
+            if (ragfairConfig.Dynamic.ItemPriceOverrideRouble.ContainsKey(itemTpl))
+            {
+                continue;
+            }
+
+            // Get new price to use, an ammo box's handbook price is the empty box so add the cartridges it comes with
             var newBasePrice =
-                handbookPrice
+                (handbookPrice + GetAmmoBoxContentsPrice(itemTpl))
                 * (GetFleaBasePriceMultiplier(itemTpl, config) + GetHideoutCraftMultiplier(itemTpl, config, hideoutCraftItems));
+            var setByMod = pricePool.TryGetValue(itemTpl, out var price) && price != templateTable.ServerPrices.GetValueOrDefault(itemTpl);
+            if (setByMod)
+            {
+                newBasePrice = price;
+            }
+
             if (newBasePrice == 0)
             {
                 continue;
@@ -95,8 +106,29 @@ public class RagfairPriceService(
                 }
             }
 
-            pricePool.AddOrUpdate(itemTpl, newBasePrice);
+            pricePool[itemTpl] = newBasePrice;
+            if (!setByMod)
+            {
+                templateTable.ServerPrices[itemTpl] = newBasePrice;
+            }
         }
+    }
+
+    protected double GetAmmoBoxContentsPrice(MongoId itemTpl)
+    {
+        if (StaticPrices is null || !itemHelper.IsOfBaseclass(itemTpl, BaseClasses.AMMO_BOX))
+        {
+            return 0;
+        }
+
+        var stackSlot = itemHelper.GetItem(itemTpl).Value?.Properties?.StackSlots?.FirstOrDefault();
+        var cartridgeTpl = stackSlot?.Properties?.Filters?.FirstOrDefault()?.Filter?.FirstOrDefault();
+        if (cartridgeTpl is null || !StaticPrices.TryGetValue(cartridgeTpl.Value, out var cartridgePrice))
+        {
+            return 0;
+        }
+
+        return cartridgePrice * (stackSlot!.MaxCount ?? 0);
     }
 
     /// <summary>
@@ -263,8 +295,17 @@ public class RagfairPriceService(
         // Iterate over each item in the offer.
         foreach (var item in offerItems)
         {
-            // Skip over armor inserts as those are not factored into item prices.
-            if (itemHelper.IsOfBaseclass(item.Template, BaseClasses.BUILT_IN_INSERTS))
+            // Skip built-in armor inserts only when prices come from prices.json, which prices the whole armor.
+            // With handbook prices the inserts carry most of the armor's value, so they must be counted.
+            if (
+                !ragfairConfig.Dynamic.GenerateBaseFleaPrices.UseHandbookPrice
+                && itemHelper.IsOfBaseclass(item.Template, BaseClasses.BUILT_IN_INSERTS)
+            )
+            {
+                continue;
+            }
+
+            if (item.SlotId == "cartridges")
             {
                 continue;
             }

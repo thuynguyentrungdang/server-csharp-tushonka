@@ -101,6 +101,10 @@ public class ItemHelper(
 
     protected static readonly FrozenSet<MongoId> _armorSlotsThatCanHoldMods = [BaseClasses.HEADWEAR, BaseClasses.VEST, BaseClasses.ARMOR];
 
+    private static readonly FrozenSet<MongoId> _repairableWeaponBaseClasses = [BaseClasses.WEAPON, BaseClasses.KNIFE];
+
+    private static readonly FrozenSet<MongoId> _repairableArmorBaseClasses = [BaseClasses.ARMORED_EQUIPMENT, BaseClasses.VEST];
+
     /// <summary>
     /// Does the provided pool of items contain the desired item
     /// </summary>
@@ -171,6 +175,29 @@ public class ItemHelper(
     }
 
     /// <summary>
+    /// Does the client create a Repairable component for this item itself
+    /// </summary>
+    /// <param name="itemTemplate">Item template to check</param>
+    /// <returns>True if the item itself supports Repairable, independently of its children</returns>
+    public bool HasRepairableComponent(TemplateItem? itemTemplate)
+    {
+        if (itemTemplate?.Properties is not { } properties)
+        {
+            return false;
+        }
+
+        if (IsOfBaseclasses(itemTemplate.Id, _repairableWeaponBaseClasses))
+        {
+            return true;
+        }
+
+        // Armour holders can be repaired through their children without owning this component.
+        return properties.MaxDurability is > 0
+            && properties.ArmorClass is > 0
+            && IsOfBaseclasses(itemTemplate.Id, _repairableArmorBaseClasses);
+    }
+
+    /// <summary>
     /// Helper method to generate an Upd based on a template
     /// </summary>
     /// <param name="itemTemplate">The item template to generate an Upd for</param>
@@ -179,8 +206,8 @@ public class ItemHelper(
     {
         Upd itemProperties = new();
 
-        // Armors, etc
-        if (itemTemplate.Properties?.MaxDurability is not null)
+        // Only add durability when the client item has a Repairable component.
+        if (itemTemplate.Properties?.MaxDurability is not null && HasRepairableComponent(itemTemplate))
         {
             itemProperties.Repairable = new UpdRepairable
             {
@@ -1323,12 +1350,7 @@ public class ItemHelper(
         }
 
         // Chose a randomly weighted cartridge that fits
-        var cartridgeTpl = DrawAmmoTpl(
-            chosenCaliber,
-            staticAmmoDist,
-            defaultCartridgeTpl,
-            weapon?.Properties?.Chambers?.FirstOrDefault()?.Properties?.Filters?.FirstOrDefault()?.Filter ?? null
-        );
+        var cartridgeTpl = DrawAmmoTpl(chosenCaliber, staticAmmoDist, defaultCartridgeTpl, GetCartridgeWhitelist(magTemplate, weapon));
         if (cartridgeTpl is null)
         {
             if (logger.IsLogEnabled(LogLevel.Debug))
@@ -1431,6 +1453,30 @@ public class ItemHelper(
     }
 
     /// <summary>
+    ///     Get the cartridges both a magazine and the chamber of its weapon accept
+    /// </summary>
+    /// <param name="magTemplate">Db template of magazine</param>
+    /// <param name="weapon">OPTIONAL - Weapon the magazine will be used for</param>
+    /// <returns>Accepted cartridge tpls, null when neither restricts them</returns>
+    protected static ISet<MongoId>? GetCartridgeWhitelist(TemplateItem magTemplate, TemplateItem? weapon)
+    {
+        // A caliber can hold cartridges the magazine refuses. The airsoft PMAG only takes BBs, which are Caliber556x45NATO
+        var magazineFilter = magTemplate.Properties?.Cartridges?.FirstOrDefault()?.Properties?.Filters?.FirstOrDefault()?.Filter;
+        var chamberFilter = weapon?.Properties?.Chambers?.FirstOrDefault()?.Properties?.Filters?.FirstOrDefault()?.Filter;
+        if (magazineFilter is null || magazineFilter.Count == 0)
+        {
+            return chamberFilter;
+        }
+
+        if (chamberFilter is null || chamberFilter.Count == 0)
+        {
+            return magazineFilter;
+        }
+
+        return magazineFilter.Where(chamberFilter.Contains).ToHashSet();
+    }
+
+    /// <summary>
     ///     Choose a random bullet type from the list of possible a magazine has
     /// </summary>
     /// <param name="magTemplate">Magazine template from Db</param>
@@ -1499,6 +1545,12 @@ public class ItemHelper(
             ammoArray.Add(
                 new ProbabilityObject<MongoId, float?>(ammoDetails.Tpl.Value, (double)ammoDetails.RelativeProbability!.Value, null)
             );
+        }
+
+        // An empty draw gives an empty MongoId rather than null, which would fill the magazine with an invalid tpl
+        if (ammoArray.Count == 0)
+        {
+            return fallbackCartridgeTpl;
         }
 
         return ammoArray.Draw().FirstOrDefault();
@@ -1692,33 +1744,44 @@ public class ItemHelper(
     /// <returns>Item array with updated IDs</returns>
     public List<Item> ReparentItemAndChildren(Item rootItem, List<Item> itemWithChildren)
     {
-        var oldRootId = itemWithChildren[0].Id;
-        Dictionary<string, MongoId> idMappings = [];
-
-        idMappings[oldRootId] = rootItem.Id;
-
-        foreach (var mod in itemWithChildren)
+        // Runs for every generated flea offer. Item lists are short, so a linear search beats building dictionaries
+        var count = itemWithChildren.Count;
+        var oldIds = new MongoId[count];
+        var newIds = new MongoId[count];
+        var newIdTexts = new string?[count];
+        for (var i = 0; i < count; i++)
         {
-            var modId = mod.Id.ToString();
+            oldIds[i] = itemWithChildren[i].Id;
+            newIds[i] = i == 0 ? rootItem.Id : new MongoId();
+        }
 
-            if (!idMappings.TryGetValue(modId, out var idValue))
+        // Parents outside the list get a new id too, shared by every item pointing at the same one
+        Dictionary<string, string>? outsideParents = null;
+
+        for (var i = 0; i < count; i++)
+        {
+            var mod = itemWithChildren[i];
+            mod.Id = newIds[i];
+            if (mod.ParentId is null)
             {
-                idValue = new MongoId();
-                idMappings[modId] = idValue;
+                continue;
             }
 
-            // Has parentId + no remapping exists for its parent
-            if (mod.ParentId != null && (!idMappings.ContainsKey(mod.ParentId) || idMappings?[mod.ParentId] is null))
-            // Make remapping for items parentId
+            var parentIndex = mod.ParentId.TryParseMongoId(out var parentId) ? Array.IndexOf(oldIds, parentId) : -1;
+            if (parentIndex >= 0)
             {
-                idMappings![mod.ParentId] = new MongoId();
+                mod.ParentId = newIdTexts[parentIndex] ??= newIds[parentIndex].ToString();
+                continue;
             }
 
-            mod.Id = idValue;
-            if (mod.ParentId != null)
+            outsideParents ??= new Dictionary<string, string>(1);
+            if (!outsideParents.TryGetValue(mod.ParentId, out var newOutsideParent))
             {
-                mod.ParentId = idMappings[mod.ParentId];
+                newOutsideParent = new MongoId().ToString();
+                outsideParents[mod.ParentId] = newOutsideParent;
             }
+
+            mod.ParentId = newOutsideParent;
         }
 
         // Force item's details into first location of presetItems

@@ -111,6 +111,11 @@ public class QuestController(
         if (newlyAccessibleQuests.Count > 0)
         {
             acceptQuestResponse.ProfileChanges[sessionID].Quests.AddRange(newlyAccessibleQuests);
+
+            // The client shows a waiting quest by itself once the time in its state has passed
+            acceptQuestResponse
+                .ProfileChanges[sessionID]
+                .QuestsStatus.AddRange(questHelper.StoreWaitingQuests(pmcData, newlyAccessibleQuests, acceptedQuest.QuestId));
         }
 
         return acceptQuestResponse;
@@ -266,21 +271,10 @@ public class QuestController(
                         var removedItem = cloner.Clone(pmcData.Inventory.Items[index]);
                         pmcData.Inventory.Items.RemoveAt(index);
 
-                        // Remove the item
-                        // If the removed item has a numeric `location` property, re-calculate all the child
-                        // element `location` properties of the parent so they are sequential, while retaining order
-                        if (removedItem.Location?.GetType() == typeof(int))
+                        // The client hands in loose ammo from any stack of a magazine, not only the top one
+                        if (removedItem.SlotId == "cartridges")
                         {
-                            var childItems = pmcData.Inventory.Items.GetItemWithChildren(removedItem.ParentId);
-                            childItems.RemoveAt(0); // Remove the parent
-
-                            // Sort by the current `location` and update
-                            childItems.Sort((a, b) => (int)a.Location > (int)b.Location ? 1 : -1);
-
-                            for (var i = 0; i < childItems.Count; i++)
-                            {
-                                childItems[i].Location = i;
-                            }
+                            pmcData.Inventory.Items.RenumberCartridges(removedItem.ParentId!);
                         }
                     }
                 }
@@ -311,7 +305,7 @@ public class QuestController(
         );
         logger.Error(errorMessage);
 
-        return httpResponseUtil.AppendErrorToOutput(output, errorMessage);
+        return httpResponseUtil.AppendErrorToOutput(output, errorMessage, BackendErrorCodes.QuestBadParam);
     }
 
     /// <summary>
@@ -334,7 +328,7 @@ public class QuestController(
             new
             {
                 questId = handoverQuestRequest.QuestId,
-                handedInTpl = itemHandedOver?.Template ?? "UNKNOWN",
+                handedInTpl = itemHandedOver?.Template.ToString() ?? "UNKNOWN",
                 requiredTpl = handoverRequirements.Target.List.FirstOrDefault(),
             }
         );

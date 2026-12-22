@@ -210,6 +210,20 @@ public class RagfairOfferService(
     }
 
     /// <summary>
+    ///     Send players their expired offers back right away instead of waiting for the expired offer threshold
+    /// </summary>
+    public void ReturnExpiredPlayerOffers()
+    {
+        foreach (var offerId in ragfairOfferHolder.GetStaleOfferIds())
+        {
+            if (ragfairOfferHolder.GetOfferById(offerId)?.IsPlayerOffer() == true)
+            {
+                ProcessStaleOffer(offerId, false);
+            }
+        }
+    }
+
+    /// <summary>
     /// Remove stale offer from flea
     /// Send offer items back when its player offer
     /// Skip trader offers - we want those to remain in 'expired' state until trader refresh
@@ -259,6 +273,9 @@ public class RagfairOfferService(
     /// <param name="playerOffer">Offer to process</param>
     protected void ReturnUnsoldPlayerOffer(RagfairOffer playerOffer)
     {
+        // Take the offer off the flea first. If sending it back fails, we don't want to retry it on every update
+        ragfairOfferHolder.RemoveOffer(playerOffer.Id, false);
+
         var offerCreatorId = playerOffer.User.Id;
         var offerCreatorProfile = profileHelper.GetProfileByPmcId(offerCreatorId);
         if (offerCreatorProfile == null)
@@ -276,24 +293,22 @@ public class RagfairOfferService(
             return;
         }
 
+        var unsoldCost = playerOffer.SummaryCost ?? 0;
+        if (!playerOffer.SellInOnePiece.GetValueOrDefault(false))
+        {
+            unsoldCost *= playerOffer.Quantity;
+        }
+
         // Reduce player ragfair rep
-        offerCreatorProfile.RagfairInfo.Rating -= globalTable.Configuration.RagFair.RatingDecreaseCount;
+        var ragfairGlobals = globalTable.Configuration.RagFair;
+        offerCreatorProfile.RagfairInfo.Rating -= ragfairGlobals.RatingDecreaseCount / ragfairGlobals.RatingSumForDecrease * unsoldCost;
         offerCreatorProfile.RagfairInfo.IsRatingGrowing = false;
 
         // Increment players 'notSellSum' value
         offerCreatorProfile.RagfairInfo.NotSellSum ??= 0;
-        offerCreatorProfile.RagfairInfo.NotSellSum += playerOffer.SummaryCost;
+        offerCreatorProfile.RagfairInfo.NotSellSum += unsoldCost;
 
-        var firstOfferItem = playerOffer.Items.FirstOrDefault();
-        if (firstOfferItem.Upd.StackObjectsCount > firstOfferItem.Upd.OriginalStackObjectsCount)
-        {
-            firstOfferItem.Upd.StackObjectsCount = firstOfferItem.Upd.OriginalStackObjectsCount;
-        }
-
-        firstOfferItem.Upd.OriginalStackObjectsCount = null;
-
-        // Remove player offer from flea
-        ragfairOfferHolder.RemoveOffer(playerOffer.Id, false);
+        SetUnsoldStackCount(playerOffer);
 
         // Send failed offer items to player in mail
         var unstackedItems = UnstackOfferItems(playerOffer.Items);
@@ -309,12 +324,7 @@ public class RagfairOfferService(
             }
         }
 
-        // Send toast notification to player
-        var notificationMessage = notifierHelper.CreateRagfairNewRatingNotification(
-            offerCreatorProfile.RagfairInfo.Rating.Value,
-            offerCreatorProfile.RagfairInfo.IsRatingGrowing.GetValueOrDefault(false)
-        );
-        _ = notificationSendHelper.SendMessageAsync(offerCreatorId, notificationMessage);
+        SendRatingChanged(offerCreatorId, offerCreatorProfile.RagfairInfo);
 
         ragfairServerHelper.ReturnItems(offerCreatorProfile.SessionId.Value, unstackedItems);
         offerCreatorProfile.RagfairInfo.Offers.Splice(indexOfOfferInProfile, 1);
@@ -326,13 +336,48 @@ public class RagfairOfferService(
     }
 
     /// <summary>
+    ///     Tell the player's game their flea rating changed
+    /// </summary>
+    /// <param name="sessionId">Player to tell</param>
+    /// <param name="ragfairInfo">The player's flea details holding the new rating</param>
+    public void SendRatingChanged(MongoId sessionId, RagfairInfo ragfairInfo)
+    {
+        var notification = notifierHelper.CreateRagfairNewRatingNotification(
+            ragfairInfo.Rating ?? 0,
+            ragfairInfo.IsRatingGrowing.GetValueOrDefault(false)
+        );
+        _ = notificationSendHelper.SendMessageAsync(sessionId, notification);
+    }
+
+    /// <summary>
+    ///     Set the stack count of a player offer's first item to the number of copies still unsold
+    /// </summary>
+    /// <param name="playerOffer">Player offer about to go back to its owner</param>
+    public void SetUnsoldStackCount(RagfairOffer playerOffer)
+    {
+        var firstOfferItem = playerOffer.Items.FirstOrDefault();
+        if (firstOfferItem.Upd.StackObjectsCount > firstOfferItem.Upd.OriginalStackObjectsCount)
+        {
+            firstOfferItem.Upd.StackObjectsCount = firstOfferItem.Upd.OriginalStackObjectsCount;
+        }
+
+        firstOfferItem.Upd.OriginalStackObjectsCount = null;
+
+        // Partial sales only lower the offer's quantity. Without this the player also gets back the items they already sold
+        if (!playerOffer.SellInOnePiece.GetValueOrDefault(false))
+        {
+            firstOfferItem.Upd.StackObjectsCount = playerOffer.Quantity;
+        }
+    }
+
+    /// <summary>
     ///     Flea offer items are stacked up often beyond the StackMaxSize limit.
     ///     Unstack the items into an array of root items and their children.
     ///     Will create new items equal to the stack.
     /// </summary>
     /// <param name="items"> Offer items to unstack </param>
     /// <returns> Unstacked array of items </returns>
-    protected List<Item> UnstackOfferItems(List<Item> items)
+    public List<Item> UnstackOfferItems(List<Item> items)
     {
         var result = new List<Item>();
         var rootItem = items[0];

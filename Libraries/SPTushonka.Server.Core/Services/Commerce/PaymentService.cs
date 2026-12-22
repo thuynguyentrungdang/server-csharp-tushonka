@@ -328,10 +328,9 @@ public class PaymentService(
     {
         var moneyItemsInInventory = GetSortedMoneyItemsInInventory(pmcData, currencyTpl, pmcData.Inventory!.Stash!.Value);
 
-        //Ensure all money items found have a upd
         foreach (var moneyStack in moneyItemsInInventory)
         {
-            moneyStack.Upd ??= new Upd { StackObjectsCount = 1 };
+            moneyStack.EnsureItemHasValidStackCount();
         }
 
         var amountAvailable = moneyItemsInInventory.Aggregate(0d, (accumulator, item) => accumulator + item.Upd!.StackObjectsCount!.Value);
@@ -407,9 +406,7 @@ public class PaymentService(
         var itemsInStashCache = GetItemInStashCache(pmcData.Inventory.Items, playerStashId);
 
         // Filter out 'Locked' money stacks as they cannot be used
-        var noLocked = moneyItemsInInventory.Where(moneyItem =>
-            moneyItem.Upd is not null && moneyItem.Upd.PinLockState != PinLockState.Locked
-        );
+        var noLocked = moneyItemsInInventory.Where(moneyItem => moneyItem.Upd?.PinLockState != PinLockState.Locked);
 
         if (noLocked.Any())
         {
@@ -578,32 +575,41 @@ public class PaymentService(
     /// <returns> True if it's in inventory </returns>
     protected InventoryLocation GetItemLocation(MongoId itemId, List<Item> inventoryItems, MongoId playerStashId)
     {
-        var inventoryItem = inventoryItems.FirstOrDefault(item => item.Id == itemId);
-        if (inventoryItem is null)
+        var visited = new HashSet<MongoId>();
+        var currentId = itemId;
+
+        while (visited.Add(currentId))
         {
-            // Doesn't exist
-            return InventoryLocation.Other;
+            var inventoryItem = inventoryItems.FirstOrDefault(item => item.Id == currentId);
+            if (inventoryItem is null)
+            {
+                // Doesn't exist
+                return InventoryLocation.Other;
+            }
+
+            // is root item and its parent is the player stash
+            if (inventoryItem.Id == playerStashId)
+            {
+                return InventoryLocation.Stash;
+            }
+
+            // is child item and its parent is a root item
+            if (inventoryItem.SlotId == "hideout")
+            {
+                return InventoryLocation.Stash;
+            }
+
+            if (inventoryItem.SlotId == "SecuredContainer")
+            {
+                return InventoryLocation.Secure;
+            }
+
+            // Walk up to parentId
+            currentId = inventoryItem.ParentId;
         }
 
-        // is root item and its parent is the player stash
-        if (inventoryItem.Id == playerStashId)
-        {
-            return InventoryLocation.Stash;
-        }
-
-        // is child item and its parent is a root item
-        if (inventoryItem.SlotId == "hideout")
-        {
-            return InventoryLocation.Stash;
-        }
-
-        if (inventoryItem.SlotId == "SecuredContainer")
-        {
-            return InventoryLocation.Secure;
-        }
-
-        // Recursive call for parentId
-        return GetItemLocation(inventoryItem.ParentId, inventoryItems, playerStashId);
+        // circular reference detected, stop
+        return InventoryLocation.Other;
     }
 
     protected enum InventoryLocation

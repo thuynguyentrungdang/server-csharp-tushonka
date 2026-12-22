@@ -6,7 +6,6 @@ using SPTarkov.Server.Core.Helpers.Bot;
 using SPTarkov.Server.Core.Helpers.Commerce;
 using SPTarkov.Server.Core.Helpers.Items;
 using SPTarkov.Server.Core.Helpers.Profile;
-using SPTarkov.Server.Core.Helpers.Quest;
 using SPTarkov.Server.Core.Helpers.Traders;
 using SPTarkov.Server.Core.Models.Common;
 using SPTarkov.Server.Core.Models.Eft.Common;
@@ -37,7 +36,6 @@ public class RagfairOfferHelper(
     RagfairHelper ragfairHelper,
     PaymentHelper paymentHelper,
     TraderHelper traderHelper,
-    QuestHelper questHelper,
     RagfairServerHelper ragfairServerHelper,
     ItemHelper itemHelper,
     RagfairOfferService ragfairOfferService,
@@ -629,45 +627,26 @@ public class RagfairOfferHelper(
         for (var index = profileOffers.Count - 1; index >= 0; index--)
         {
             var offer = profileOffers[index];
-            if (currentTimestamp > offer.EndTime)
+            var sellInOnePiece = offer.SellInOnePiece.GetValueOrDefault(false);
+
+            var latestSellTime = Math.Min(currentTimestamp, offer.EndTime ?? currentTimestamp);
+            while (offer.SellResults?.Count > 0 && offer.SellResults[0].SellTime.GetValueOrDefault(0) <= latestSellTime)
             {
-                // Offer has expired before selling, skip as it will be processed in RemoveExpiredOffers()
-                continue;
+                var boughtAmount = sellInOnePiece ? 1 : Math.Min(offer.SellResults[0].Amount ?? 1, offer.Quantity);
+                var isSoldOut = sellInOnePiece || boughtAmount == offer.Quantity;
+
+                IncreaseProfileRagfairRating(profileHelper.GetFullProfile(sessionId), offer.SummaryCost * boughtAmount);
+
+                // Remove the sell result object now it has been processed
+                offer.SellResults.RemoveAt(0);
+
+                // Can delete offer object, must run last
+                CompleteOffer(sessionId, offer, boughtAmount);
+                if (isSoldOut)
+                {
+                    break;
+                }
             }
-
-            if (offer.SellResults is null || !offer.SellResults.Any() || currentTimestamp < offer.SellResults.FirstOrDefault()?.SellTime)
-            {
-                // Not sold / too early to check
-                continue;
-            }
-
-            var firstSellResult = offer.SellResults?.FirstOrDefault();
-            if (firstSellResult is null)
-            {
-                continue;
-            }
-
-            // Checks first item, first is spliced out of array after being processed
-            // Item sold
-            var totalItemsCount = 1d;
-            var boughtAmount = 1;
-
-            // Does item need to be re-stacked
-            if (!offer.SellInOnePiece.GetValueOrDefault(false))
-            {
-                // offer.items.reduce((sum, item) => sum + item.upd?.StackObjectsCount ?? 0, 0);
-                totalItemsCount = GetTotalStackCountSize([offer.Items]);
-                boughtAmount = firstSellResult.Amount ?? boughtAmount;
-            }
-
-            var ratingToAdd = offer.SummaryCost / totalItemsCount * boughtAmount;
-            IncreaseProfileRagfairRating(profileHelper.GetFullProfile(sessionId), ratingToAdd.Value);
-
-            // Remove the sell result object now it has been processed
-            offer.SellResults.Remove(firstSellResult);
-
-            // Can delete offer object, must run last
-            CompleteOffer(sessionId, offer, boughtAmount);
         }
 
         return true;
@@ -704,6 +683,8 @@ public class RagfairOfferHelper(
 
         profile.CharacterData.PmcData.RagfairInfo.Rating +=
             ragfairGlobalsConfig.RatingIncreaseCount / ragfairGlobalsConfig.RatingSumForIncrease * amountToIncrementBy;
+
+        ragfairOfferService.SendRatingChanged(profile.ProfileInfo.ProfileId.Value, profile.CharacterData.PmcData.RagfairInfo);
     }
 
     /// <summary>
@@ -810,21 +791,21 @@ public class RagfairOfferHelper(
             HandbookId = itemTpl,
         };
 
-        var storageTimeSeconds = timeUtil.GetHoursAsSeconds((int)questHelper.GetMailItemRedeemTimeHoursForProfile(sellerProfile));
+        var storageTimeHours = globalTable.Configuration.RagFair.YouSellOfferMaxStorageTimeInHour;
         mailSendService.SendDirectNpcMessageToPlayer(
             offerOwnerSessionId,
             Models.Enums.Traders.RAGMAN,
             MessageType.FleamarketMessage,
             GetLocalisedOfferSoldMessage(itemTpl, boughtAmount),
             paymentItemsToSendToPlayer,
-            storageTimeSeconds,
+            timeUtil.GetHoursAsSeconds((int)storageTimeHours),
             null,
             ragfairDetails
         );
 
         // Adjust sellers sell sum values
         sellerProfile.RagfairInfo.SellSum ??= 0;
-        sellerProfile.RagfairInfo.SellSum += offer.SummaryCost;
+        sellerProfile.RagfairInfo.SellSum += offer.SummaryCost * boughtAmount;
 
         return eventOutputHolder.GetOutput(offerOwnerSessionId);
     }
@@ -897,19 +878,26 @@ public class RagfairOfferHelper(
             return false;
         }
 
-        if (searchRequest.OneHourExpiration.GetValueOrDefault(false) && offer.EndTime - timeUtil.GetTimeStamp() > TimeUtil.OneHourAsSeconds)
+        var currentTimestamp = timeUtil.GetTimeStamp();
+        if (!isTraderOffer && offer.EndTime <= currentTimestamp)
+        {
+            return false;
+        }
+
+        if (searchRequest.OneHourExpiration.GetValueOrDefault(false) && offer.EndTime - currentTimestamp > TimeUtil.OneHourAsSeconds)
         // offer expires within an hour
         {
             return false;
         }
 
-        if (searchRequest.QuantityFrom > 0 && offerRootItem.Upd.StackObjectsCount < searchRequest.QuantityFrom)
+        var itemCount = isTraderOffer ? offerRootItem.Upd.StackObjectsCount : offer.Quantity;
+        if (searchRequest.QuantityFrom > 0 && itemCount < searchRequest.QuantityFrom)
         // Too few items to offer
         {
             return false;
         }
 
-        if (searchRequest.QuantityTo > 0 && offerRootItem.Upd.StackObjectsCount > searchRequest.QuantityTo)
+        if (searchRequest.QuantityTo > 0 && itemCount > searchRequest.QuantityTo)
         // Too many items to offer
         {
             return false;

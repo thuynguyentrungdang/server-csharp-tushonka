@@ -12,8 +12,8 @@ using SPTarkov.Server.Core.Models.Eft.Hideout;
 using SPTarkov.Server.Core.Models.Eft.Profile;
 using SPTarkov.Server.Core.Models.Enums;
 using SPTarkov.Server.Core.Models.Enums.Hideout;
-using SPTarkov.Server.Core.Models.Spt.Config;
 using SPTarkov.Server.Core.Models.Spt.Tables;
+using SPTarkov.Server.Core.Services.Commerce;
 using SPTarkov.Server.Core.Services.Locales;
 using SPTarkov.Server.Core.Utils;
 
@@ -27,25 +27,47 @@ public partial class ProfileFixerService(
     ISptLogger<ProfileFixerService> logger,
     TemplateTable templateTable,
     GlobalTable globalTable,
-    TradersTable tradersTable,
     JsonUtil jsonUtil,
     RewardHelper rewardHelper,
     HideoutHelper hideoutHelper,
     ServerLocalisationService serverLocalisationService,
-    CoreConfig coreConfig
+    MailSendService mailSendService
 )
 {
+    /// <summary>
+    ///     Some profiles hold the same quest more than once, everything that looks a quest up by id reads the first
+    ///     record, so that one holds the progress and the rest are removed
+    /// </summary>
+    /// <param name="pmcProfile">Profile to remove duplicate quests from</param>
+    public void RemoveDuplicateQuests(PmcData pmcProfile)
+    {
+        if (pmcProfile.Quests is null)
+        {
+            return;
+        }
+
+        var seen = new HashSet<MongoId>();
+        var removed = pmcProfile.Quests.RemoveAll(quest => !seen.Add(quest.QId));
+        if (removed > 0)
+        {
+            logger.Warning($"Removed {removed} duplicate quest record(s) from profile: {pmcProfile.Id}");
+        }
+    }
+
     /// <summary>
     ///     Find issues in the pmc profile data that may cause issues and fix them
     /// </summary>
     /// <param name="pmcProfile">profile to check and fix</param>
     public void CheckForAndFixPmcProfileIssues(PmcData pmcProfile)
     {
+        RemoveDuplicateQuests(pmcProfile);
         RemoveDanglingConditionCounters(pmcProfile);
         RemoveDanglingTaskConditionCounters(pmcProfile);
         RemoveOrphanedQuests(pmcProfile);
         VerifyQuestProductionUnlocks(pmcProfile);
         FixOrphanedInsurance(pmcProfile);
+        CheckForAndFixCircularParentReferences(pmcProfile);
+        FixCartridgePositions(pmcProfile);
 
         if (pmcProfile.Hideout is not null)
         {
@@ -174,38 +196,6 @@ public partial class ProfileFixerService(
                 logger.Warning($"Fixed item: {item.Id}s undefined StackObjectsCount value, now set to 1");
                 item.Upd.StackObjectsCount = 1;
             }
-        }
-
-        // Iterate over clothing
-        var customizationDb = templateTable.Customization;
-        var customizationDbArray = customizationDb.Values;
-        var playerIsUsec = string.Equals(pmcProfile.Info!.Side, "usec", StringComparison.OrdinalIgnoreCase);
-
-        // check Body
-        if (customizationDb.ContainsKey(pmcProfile.Customization?.Body ?? MongoId.Empty()))
-        {
-            var defaultBody = playerIsUsec
-                ? customizationDbArray.FirstOrDefault(x => x.Name == "DefaultUsecBody")
-                : customizationDbArray.FirstOrDefault(x => x.Name == "DefaultBearBody");
-            pmcProfile.Customization!.Body = defaultBody!.Id;
-        }
-
-        // check Hands
-        if (customizationDb.ContainsKey(pmcProfile.Customization?.Hands ?? MongoId.Empty()))
-        {
-            var defaultHands = playerIsUsec
-                ? customizationDbArray.FirstOrDefault(x => x.Name == "DefaultUsecHands")
-                : customizationDbArray.FirstOrDefault(x => x.Name == "DefaultBearHands");
-            pmcProfile.Customization!.Hands = defaultHands!.Id;
-        }
-
-        // check Feet
-        if (customizationDb.ContainsKey(pmcProfile.Customization?.Feet ?? MongoId.Empty()))
-        {
-            var defaultFeet = playerIsUsec
-                ? customizationDbArray.FirstOrDefault(x => x.Name == "DefaulUsecFeet")
-                : customizationDbArray.FirstOrDefault(x => x.Name == "DefaultBearFeet");
-            pmcProfile.Customization!.Feet = defaultFeet!.Id;
         }
     }
 
@@ -638,44 +628,147 @@ public partial class ProfileFixerService(
         };
     }
 
-    public void CheckForAndRemoveInvalidTraders(SptProfile fullProfile)
+    // Every profile passes through DisabledModdedContentService before this could run, so no missing trader is ever left
+    [Obsolete("Missing traders are stored by DisabledModdedContentService when profiles load")]
+    public void CheckForAndRemoveInvalidTraders(SptProfile fullProfile) { }
+
+    /// <summary>
+    ///     Close gaps in the cartridge positions of every magazine and ammo box, which stop the client loading the profile
+    /// </summary>
+    /// <param name="pmcProfile">Profile to check and repair</param>
+    public void FixCartridgePositions(PmcData pmcProfile)
     {
-        foreach (var (traderId, _) in fullProfile.CharacterData?.PmcData?.TradersInfo ?? [])
+        var items = pmcProfile.Inventory?.Items;
+        if (items is null)
         {
-            if (!tradersTable.ContainsKey(traderId))
-            {
-                if (coreConfig.Fixes.RemoveInvalidTradersFromProfile)
-                {
-                    logger.Warning(
-                        $"Non - default trader: {traderId} removed from PMC TradersInfo in: {fullProfile.ProfileInfo?.ProfileId} profile"
-                    );
+            return;
+        }
 
-                    fullProfile.CharacterData?.PmcData?.TradersInfo.Remove(traderId);
-                }
-                else
+        var parentIds = items
+            .Where(item => item.SlotId == "cartridges" && item.ParentId is not null)
+            .Select(item => item.ParentId!)
+            .ToHashSet();
+        var fixedCount = parentIds.Count(parentId => items.RenumberCartridges(parentId));
+        if (fixedCount > 0)
+        {
+            logger.Warning($"Closed gaps in the cartridge positions of {fixedCount} magazine(s) in profile: {pmcProfile.Id}");
+        }
+    }
+
+    /// <summary>
+    ///     Detects items whose parent chain contains a circular reference and removes them from the
+    ///     inventory, mailing them back to the player rather than deleting them outright
+    /// </summary>
+    /// <param name="pmcProfile">Profile to check and repair</param>
+    public void CheckForAndFixCircularParentReferences(PmcData pmcProfile)
+    {
+        if (pmcProfile.Inventory?.Items is null || pmcProfile.Inventory.Stash is null)
+        {
+            return;
+        }
+
+        var items = pmcProfile.Inventory.Items;
+        var itemsById = items.ToDictionary(item => item.Id);
+        var stashId = pmcProfile.Inventory.Stash.Value;
+
+        var corruptedIds = new HashSet<MongoId>();
+        var confirmedGoodIds = new HashSet<MongoId>();
+
+        foreach (var item in items)
+        {
+            // root itself can't be part of a cycle
+            if (item.Id == stashId)
+            {
+                continue;
+            }
+
+            if (corruptedIds.Contains(item.Id) || confirmedGoodIds.Contains(item.Id))
+            {
+                continue;
+            }
+
+            var path = new List<MongoId>();
+            var pathSet = new HashSet<MongoId>();
+            var currentId = item.Id;
+            var hitCycle = false;
+
+            while (itemsById.TryGetValue(currentId, out var current))
+            {
+                if (confirmedGoodIds.Contains(currentId))
                 {
-                    logger.Error(serverLocalisationService.GetText("fixer-trader_found", traderId.ToString()));
+                    // walked into a chain already proven fine, stop early
+                    break;
                 }
+
+                if (!pathSet.Add(currentId))
+                {
+                    // revisited a node on this path - circular reference
+                    hitCycle = true;
+                    break;
+                }
+
+                path.Add(currentId);
+
+                // same slots checked in PaymentService.GetItemLocation
+                if (currentId == stashId || current.SlotId == "hideout" || current.SlotId == "SecuredContainer")
+                {
+                    // Reached a legitimate root
+                    break;
+                }
+
+                if (current.ParentId is null)
+                {
+                    break;
+                }
+
+                currentId = current.ParentId;
+            }
+
+            var target = hitCycle ? corruptedIds : confirmedGoodIds;
+            foreach (var id in path)
+            {
+                target.Add(id);
             }
         }
 
-        foreach (var (traderId, _) in fullProfile.CharacterData?.ScavData?.TradersInfo ?? [])
+        // all good, return early
+        if (corruptedIds.Count == 0)
         {
-            if (!tradersTable.ContainsKey(traderId))
-            {
-                if (coreConfig.Fixes.RemoveInvalidTradersFromProfile)
-                {
-                    logger.Warning(
-                        $"Non - default trader: {traderId} removed from Scav TradersInfo in: {fullProfile.ProfileInfo?.ProfileId} profile"
-                    );
-                    fullProfile.CharacterData?.ScavData?.TradersInfo.Remove(traderId);
-                }
-                else
-                {
-                    logger.Error(serverLocalisationService.GetText("fixer-trader_found", traderId.ToString()));
-                }
-            }
+            return;
         }
+
+        logger.Warning(
+            $"Found {corruptedIds.Count} item(s) with circular parent references in profile: {pmcProfile.Id}. Removing and mailing back to player."
+        );
+
+        // create new item with a new instance id and break parent child relationship for safety
+        var itemsToMail = items
+            .Where(item => corruptedIds.Contains(item.Id))
+            .Select(item => new Item
+            {
+                Id = new MongoId(),
+                Template = item.Template,
+                Upd = item.Upd,
+            })
+            .ToList();
+
+        // remove all corrupted items as they will be mailed
+        pmcProfile.Inventory.Items.RemoveAll(item => corruptedIds.Contains(item.Id));
+
+        var sessionId = pmcProfile.SessionId;
+        if (sessionId is null)
+        {
+            logger.Warning($"Unable to mail corrupted items back to player, SessionId is null");
+
+            return;
+        }
+
+        // mail items to player
+        mailSendService.SendSystemMessageToPlayer(
+            sessionId.Value,
+            serverLocalisationService.GetText("inventory-corrupted_items_returned"),
+            itemsToMail
+        );
     }
 
     [GeneratedRegex("[^a-zA-Z0-9 -]")]

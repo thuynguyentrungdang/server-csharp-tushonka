@@ -25,6 +25,7 @@ public static class ProfileExtensions
     ///     Upgrade hideout wall from starting level to interactable level if necessary stations have been upgraded
     /// </summary>
     /// <param name="profile">Profile to upgrade wall in</param>
+    [Obsolete("Skips the wall stages that build by themselves. Use HideoutHelper.StartHideoutWall")]
     public static void UnlockHideoutWallInProfile(this PmcData profile)
     {
         var profileHideoutAreas = profile.Hideout.Areas;
@@ -299,6 +300,12 @@ public static class ProfileExtensions
             {
                 insuredItems.RemoveAt(insuredItemIndex);
             }
+        }
+
+        var rootItem = itemAndChildrenToRemove[0];
+        if (rootItem.SlotId == "cartridges")
+        {
+            inventoryItems.RenumberCartridges(rootItem.ParentId!);
         }
     }
 

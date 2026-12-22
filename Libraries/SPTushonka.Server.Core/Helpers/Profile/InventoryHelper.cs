@@ -32,6 +32,13 @@ public class InventoryHelper(
 {
     private static readonly HashSet<MongoId> _variableSizeItemTypes = [BaseClasses.WEAPON, BaseClasses.FUNCTIONAL_MOD, BaseClasses.MOD];
 
+    private static readonly HashSet<MongoId> _unlockedWeaponCrates =
+    [
+        ItemTpl.RANDOMLOOTCONTAINER_ARENA_WEAPONCRATE_VIOLET_OPEN,
+        ItemTpl.RANDOMLOOTCONTAINER_ARENA_WEAPONCRATE_BLUE_OPEN,
+        ItemTpl.RANDOMLOOTCONTAINER_ARENA_WEAPONCRATE_GREEN_OPEN,
+    ];
+
     /// <summary>
     ///     Add multiple items to player stash (assuming they all fit)
     /// </summary>
@@ -490,6 +497,13 @@ public class InventoryHelper(
                 insuredItems.RemoveAt(insuredItemIndex);
             }
         }
+
+        // Crafts, upgrades and barters can take a stack from the middle of a magazine
+        var rootItem = itemAndChildrenToRemove[0];
+        if (rootItem.SlotId == "cartridges")
+        {
+            inventoryItems.RenumberCartridges(rootItem.ParentId!);
+        }
     }
 
     /// <summary>
@@ -607,6 +621,21 @@ public class InventoryHelper(
     {
         // -> Prepares item Width and height returns [sizeX, sizeY]
         return GetSizeByInventoryItemHash(itemTpl, itemId, inventoryItems.GetInventoryItemHash());
+    }
+
+    /// <summary>
+    ///     Get the size of an item including attachments, taking into account whether it is folded
+    /// </summary>
+    /// <param name="itemTpl">Items template id</param>
+    /// <param name="itemId">Items id</param>
+    /// <param name="inventoryItemHash">Hashmap of the items the item belongs to</param>
+    /// <returns>Width and height of the item in grid cells</returns>
+    public ItemSize GetItemSizeFromHash(MongoId itemTpl, MongoId itemId, InventoryItemHash inventoryItemHash)
+    {
+        // Wraps the tuple version so mod patches on it still apply
+        var (width, height) = GetSizeByInventoryItemHash(itemTpl, itemId, inventoryItemHash);
+
+        return new ItemSize { Width = width, Height = height };
     }
 
     /// <summary>
@@ -892,7 +921,7 @@ public class InventoryHelper(
     /// </summary>
     /// <param name="pmcData">Player profile</param>
     /// <returns>2-dimensional array</returns>
-    protected int[,] GetStashSlotMap(PmcData pmcData)
+    public int[,] GetStashSlotMap(PmcData pmcData)
     {
         var (horizontal, vertical) = GetPlayerStashSize(pmcData);
         return GetContainerMap(horizontal, vertical, pmcData.Inventory.Items, pmcData.Inventory.Stash.Value);
@@ -919,9 +948,22 @@ public class InventoryHelper(
     /// </summary>
     /// <param name="pmcData">Player profile</param>
     /// <returns>two-dimensional array</returns>
-    protected int[,] GetSortingTableSlotMap(PmcData pmcData)
+    public int[,] GetSortingTableSlotMap(PmcData pmcData)
     {
         return GetContainerMap(10, 45, pmcData.Inventory.Items, pmcData.Inventory.SortingTable.Value);
+    }
+
+    /// <summary>
+    ///     Get the size of a player's stash grid, including rows added by bonuses
+    /// </summary>
+    /// <param name="pmcData">Profile to get stash size of</param>
+    /// <returns>Width and height of the stash in grid cells</returns>
+    public ItemSize GetStashSize(PmcData pmcData)
+    {
+        // Wraps the tuple version so mod patches on it still apply
+        var (width, height) = GetPlayerStashSize(pmcData);
+
+        return new ItemSize { Width = width, Height = height };
     }
 
     /// <summary>
@@ -1151,6 +1193,26 @@ public class InventoryHelper(
         inventoryConfig.RandomLootContainers.TryGetValue(itemTpl, out var result);
 
         return result;
+    }
+
+    /// <summary>
+    ///     Check whether a random loot container gives a weapon, like a sealed weapon case does
+    /// </summary>
+    /// <param name="container">Container template</param>
+    /// <returns>True for sealed weapon cases and unlocked weapon crates</returns>
+    public static bool IsWeaponCase(TemplateItem container)
+    {
+        return container.Name?.Contains("event_container_airdrop") == true || _unlockedWeaponCrates.Contains(container.Id);
+    }
+
+    /// <summary>
+    ///     Check whether the server has loot for a random loot container. The player can't open one without it
+    /// </summary>
+    /// <param name="container">Container template</param>
+    /// <returns>True when the player can open the container</returns>
+    public bool CanOpenRandomLootContainer(TemplateItem container)
+    {
+        return IsWeaponCase(container) || GetRandomLootContainerRewardDetails(container.Id) is not null;
     }
 
     /// <summary>

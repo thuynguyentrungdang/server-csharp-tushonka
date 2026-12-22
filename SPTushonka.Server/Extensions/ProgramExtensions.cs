@@ -1,11 +1,13 @@
 ﻿using System.Net;
 using System.Net.Sockets;
+using Microsoft.AspNetCore.HttpOverrides;
 using SPTarkov.DI;
 using SPTarkov.Server.Core.DI;
 using SPTarkov.Server.Core.Models.Spt.Config;
 using SPTarkov.Server.Core.Services;
 using SPTarkov.Server.Core.Services.Locales;
 using SPTarkov.Server.Exceptions;
+using SPTarkov.Server.Web.Utils;
 
 namespace SPTarkov.Server.Extensions;
 
@@ -43,6 +45,40 @@ public static class ProgramExtensions
 
                 await onLoad.OnLoadAsync(cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    extension(WebApplication app)
+    {
+        /// <summary>
+        ///     Take the client IP and scheme from a reverse proxy's X-Forwarded-For and X-Forwarded-Proto headers.
+        ///     Only proxies on this PC and those in <see cref="HttpConfig.TrustedProxies"/> are believed.
+        /// </summary>
+        public void UseSptForwardedHeaders()
+        {
+            app.UseLocalVisitorDetection();
+
+            var options = new ForwardedHeadersOptions
+            {
+                ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+            };
+            foreach (var proxy in app.Services.GetRequiredService<HttpConfig>().TrustedProxies)
+            {
+                if (IPAddress.TryParse(proxy, out var address))
+                {
+                    options.KnownProxies.Add(address);
+                }
+                else if (System.Net.IPNetwork.TryParse(proxy, out var network))
+                {
+                    options.KnownIPNetworks.Add(network);
+                }
+                else
+                {
+                    app.Logger.LogWarning("Trusted proxy {Proxy} in http.json is not an IP address or range, ignoring it", proxy);
+                }
+            }
+
+            app.UseForwardedHeaders(options);
         }
     }
 

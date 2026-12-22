@@ -1,11 +1,18 @@
 using NUnit.Framework;
+using SPTarkov.Server.Core.Controllers;
+using SPTarkov.Server.Core.Helpers.Profile;
 using SPTarkov.Server.Core.Helpers.Quest;
+using SPTarkov.Server.Core.Helpers.Traders;
 using SPTarkov.Server.Core.Models.Common;
 using SPTarkov.Server.Core.Models.Eft.Common;
 using SPTarkov.Server.Core.Models.Eft.Common.Tables;
 using SPTarkov.Server.Core.Models.Eft.Profile;
+using SPTarkov.Server.Core.Models.Eft.Quests;
 using SPTarkov.Server.Core.Models.Enums;
+using SPTarkov.Server.Core.Routers;
 using SPTarkov.Server.Core.Servers;
+using SPTarkov.Server.Core.Utils.Cloners;
+using SPTarkov.Server.Core.Utils.Json;
 
 namespace UnitTests.Tests.Helpers;
 
@@ -13,6 +20,12 @@ namespace UnitTests.Tests.Helpers;
 public class QuestHelperTests
 {
     private const int GoodTimesLevelRequirement = 27;
+
+    private static readonly MongoId BadRepEvidence = new("5967530a86f77462ba22226b");
+    private static readonly MongoId BadRepEvidenceCase = new("5938188786f77474f723e87f");
+    private static readonly MongoId SupplyPlans = new("596a0e1686f7741ddf17dbee");
+    private static readonly MongoId KindOfSabotage = new("596a101f86f7741ddb481582");
+    private static readonly MongoId SupplyPlansCase = new("5938878586f7741b797c562f");
 
     private QuestHelper _questHelper = default!;
     private SaveServer _saveServer = default!;
@@ -50,6 +63,225 @@ public class QuestHelperTests
             Is.True,
             "EOD profile should see the whitelisted quest once prerequisites are met"
         );
+    }
+
+    [Test]
+    public void GetClientQuests_ReturnsCopies_DatabaseQuestUntouched()
+    {
+        var sessionId = AddProfileFulfillingGoodTimes(GameEditions.STANDARD);
+
+        var quest = _questHelper.GetClientQuests(sessionId).First(q => q.Rewards?.Count > 0);
+        var dbQuest = _questHelper.GetQuestsFromDb().First(q => q.Id == quest.Id);
+        var dbRewards = dbQuest.Rewards!;
+        var dbRewardCount = dbRewards.Count;
+
+        var dbStatus = dbQuest.SptStatus;
+        quest.Rewards!.Clear();
+        quest.SptStatus = QuestStatusEnum.Fail;
+
+        Assert.That(quest, Is.Not.SameAs(dbQuest));
+        Assert.That(dbQuest.Rewards, Is.SameAs(dbRewards));
+        Assert.That(dbQuest.Rewards, Has.Count.EqualTo(dbRewardCount));
+        Assert.That(dbQuest.SptStatus, Is.EqualTo(dbStatus));
+    }
+
+    [TestCase(0.1, false)]
+    [TestCase(0.2, true)]
+    public void TraderStandingRequirementCheck_FractionalRequirement_ComparesUnrounded(double standing, bool expected)
+    {
+        var condition = new QuestCondition
+        {
+            Id = new MongoId(),
+            DynamicLocale = false,
+            ConditionType = "TraderStanding",
+            Target = new ListOrT<string>(null, Traders.PRAPOR.ToString()),
+            Value = 0.2,
+            CompareMethod = ">=",
+        };
+        var pmc = new PmcData
+        {
+            TradersInfo = new Dictionary<MongoId, TraderInfo>
+            {
+                {
+                    Traders.PRAPOR,
+                    new TraderInfo { Standing = standing }
+                },
+            },
+        };
+
+        Assert.That(_questHelper.TraderStandingRequirementCheck(condition, pmc), Is.EqualTo(expected));
+    }
+
+    [TestCase(null, true)]
+    [TestCase(true, true)]
+    [TestCase(false, false)]
+    public void FailQuest_QuestItemOnlyItNeeds_RemovedUnlessTheRequestKeepsIt(bool? removeExcessItems, bool removed)
+    {
+        var pmc = AddProfileWithQuestItem(BadRepEvidenceCase, BadRepEvidence);
+        var sessionId = pmc.SessionId!.Value;
+        var caseId = pmc.Inventory!.Items!.Single(item => item.Template == BadRepEvidenceCase).Id;
+        var output = DI.GetInstance().GetService<EventOutputHolder>().GetOutput(sessionId);
+
+        _questHelper.FailQuest(
+            pmc,
+            new FailQuestRequestData { QuestId = BadRepEvidence, RemoveExcessItems = removeExcessItems },
+            sessionId,
+            output
+        );
+
+        Assert.That(pmc.Inventory.Items.Any(item => item.Id == caseId), Is.EqualTo(!removed));
+        Assert.That(output.ProfileChanges[sessionId].Items.DeletedItems.Any(item => item.Id == caseId), Is.EqualTo(removed));
+    }
+
+    [Test]
+    public void FailQuest_QuestItemAnotherRunningQuestNeeds_IsKept()
+    {
+        var pmc = AddProfileWithQuestItem(SupplyPlansCase, SupplyPlans, KindOfSabotage);
+        var sessionId = pmc.SessionId!.Value;
+
+        _questHelper.FailQuest(
+            pmc,
+            new FailQuestRequestData { QuestId = KindOfSabotage },
+            sessionId,
+            DI.GetInstance().GetService<EventOutputHolder>().GetOutput(sessionId)
+        );
+
+        Assert.That(pmc.Inventory!.Items!.Any(item => item.Template == SupplyPlansCase), Is.True);
+    }
+
+    [TestCase(QuestStatusEnum.Started, QuestStatusEnum.Fail)]
+    [TestCase(QuestStatusEnum.Success, QuestStatusEnum.Success)]
+    public void CompleteQuest_OtherQuestFailsOnIt_FailsUnlessFinished(QuestStatusEnum before, QuestStatusEnum after)
+    {
+        var pmc = AddProfileWithQuestItem(SupplyPlansCase, SupplyPlans, KindOfSabotage);
+        var sessionId = pmc.SessionId!.Value;
+        DI.GetInstance().GetService<TraderHelper>().ResetTrader(sessionId, Traders.SKIER);
+        var supplyPlans = pmc.Quests!.Single(quest => quest.QId == SupplyPlans);
+        supplyPlans.Status = before;
+
+        _questHelper.CompleteQuest(pmc, new CompleteQuestRequestData { QuestId = KindOfSabotage }, sessionId);
+
+        Assert.That(supplyPlans.Status, Is.EqualTo(after));
+    }
+
+    [Test]
+    public void HandoverQuest_ItemNoLongerInProfile_ReturnsAnError()
+    {
+        var pmc = AddProfileWithQuestItem(SupplyPlansCase, SupplyPlans);
+        var conditions = _questHelper.GetQuestFromDb(SupplyPlans, pmc)!.Conditions.AvailableForFinish!;
+
+        var output = DI.GetInstance()
+            .GetService<QuestController>()
+            .HandoverQuest(
+                pmc,
+                new HandoverQuestRequestData
+                {
+                    QuestId = SupplyPlans,
+                    ConditionId = conditions.First(condition => condition.ConditionType == "HandoverItem").Id,
+                    Items = [new() { Id = new MongoId(), Count = 1 }],
+                },
+                pmc.SessionId!.Value
+            );
+
+        Assert.That(output.Warnings, Has.Count.EqualTo(1));
+    }
+
+    private PmcData AddProfileWithQuestItem(MongoId questItemTpl, params MongoId[] startedQuests)
+    {
+        var profileHelper = DI.GetInstance().GetService<ProfileHelper>();
+        var template = DI.GetInstance().GetService<ICloner>().Clone(profileHelper.GetProfileTemplateForSide("Standard", "Usec"))!;
+        var sessionId = new MongoId();
+        var pmc = template.Character!;
+        pmc.Id = sessionId;
+        pmc.SessionId = sessionId;
+        pmc.RepeatableQuests = [];
+        pmc.Quests = startedQuests
+            .Select(questId => new QuestStatus
+            {
+                QId = questId,
+                StartTime = 0,
+                Status = QuestStatusEnum.Started,
+                StatusTimers = new Dictionary<QuestStatusEnum, double> { { QuestStatusEnum.Started, 0 } },
+            })
+            .ToList();
+        pmc.Inventory!.Items!.Add(
+            new Item
+            {
+                Id = new MongoId(),
+                Template = questItemTpl,
+                ParentId = pmc.Inventory.QuestStashItems.ToString(),
+                SlotId = "hideout",
+            }
+        );
+
+        _saveServer.AddProfile(
+            new SptProfile
+            {
+                ProfileInfo = new SPTarkov.Server.Core.Models.Eft.Profile.Info { ProfileId = sessionId, Edition = "Standard" },
+                CharacterData = new Characters { PmcData = pmc, ScavData = new PmcData() },
+                DialogueRecords = template.Dialogues ?? [],
+                UserBuildData = template.UserBuilds,
+                SptData = profileHelper.GetDefaultSptDataObject(),
+                InsuranceList = [],
+                TraderPurchases = [],
+            }
+        );
+
+        return pmc;
+    }
+
+    [Test]
+    public void AcceptQuest_QuestWithATimerOnTheAcceptedOne_StartsOnTheFirstAccept()
+    {
+        var sessionId = AddProfileFulfillingGoodTimes(GameEditions.STANDARD);
+        var pmc = _saveServer.GetProfile(sessionId).CharacterData!.PmcData!;
+        pmc.Bonuses = [];
+        var controller = DI.GetInstance().GetService<QuestController>();
+
+        var waiting = controller
+            .AcceptQuest(pmc, new AcceptQuestRequestData { QuestId = QuestTpl.A_HELPING_HAND }, sessionId)
+            .ProfileChanges[sessionId]
+            .QuestsStatus!.Single(quest => quest.QId == QuestTpl.SHIPPING_DELAY_PART_2)
+            .Status;
+        controller.AcceptQuest(pmc, new AcceptQuestRequestData { QuestId = QuestTpl.SHIPPING_DELAY_PART_2 }, sessionId);
+
+        Assert.That(waiting, Is.EqualTo(QuestStatusEnum.AvailableAfter));
+        Assert.That(pmc.Quests!.Single(quest => quest.QId == QuestTpl.SHIPPING_DELAY_PART_2).Status, Is.EqualTo(QuestStatusEnum.Started));
+    }
+
+    [Test]
+    public void GetClientQuests_QuestItOpenedWithIsDone_KeepsAnOpenQuestOnOffer([Values] bool alreadyOpen)
+    {
+        var sessionId = AddProfileFulfillingGoodTimes(GameEditions.STANDARD);
+        var pmc = _saveServer.GetProfile(sessionId).CharacterData!.PmcData!;
+        pmc.TradersInfo![Traders.BTR] = new TraderInfo
+        {
+            LoyaltyLevel = 1,
+            Standing = 0,
+            Unlocked = true,
+        };
+        AddQuest(QuestTpl.A_HELPING_HAND, QuestStatusEnum.Success);
+        if (alreadyOpen)
+        {
+            AddQuest(QuestTpl.SHIPPING_DELAY_PART_2, QuestStatusEnum.AvailableForStart);
+        }
+
+        var quests = _questHelper.GetClientQuests(sessionId);
+
+        Assert.That(quests.Any(quest => quest.Id == QuestTpl.SHIPPING_DELAY_PART_2), Is.EqualTo(alreadyOpen));
+
+        void AddQuest(MongoId questId, QuestStatusEnum status)
+        {
+            pmc.Quests!.Add(
+                new QuestStatus
+                {
+                    QId = questId,
+                    StartTime = 0,
+                    Status = status,
+                    StatusTimers = new Dictionary<QuestStatusEnum, double> { { status, 0 } },
+                }
+            );
+        }
     }
 
     private MongoId AddProfileFulfillingGoodTimes(string gameVersion)

@@ -1,14 +1,19 @@
 ﻿using System.Collections.Concurrent;
 using SPTarkov.DI.Annotations;
 using SPTarkov.Server.Core.Models.Common;
+using SPTarkov.Server.Core.Models.Eft.Profile;
 using SPTarkov.Server.Core.Models.Spt.Services;
+using SPTarkov.Server.Core.Servers;
 using SPTarkov.Server.Core.Utils;
 
 namespace SPTarkov.Server.Core.Services.Profile;
 
 [Injectable(InjectionType.Singleton)]
-public class ProfileActivityService(TimeUtil timeUtil)
+public class ProfileActivityService(TimeUtil timeUtil, SaveServer saveServer)
 {
+    // Keepalive arrives every 140 seconds. A longer silence means the client was closed.
+    private const long MaxConnectedGapSeconds = 300;
+
     private readonly ConcurrentDictionary<MongoId, ProfileActivityData> _activeProfiles = [];
 
     public void AddActiveProfile(MongoId sessionId, long clientStartedTimestamp)
@@ -16,12 +21,18 @@ public class ProfileActivityService(TimeUtil timeUtil)
         _activeProfiles.AddOrUpdate(
             sessionId,
             // On add value
-            key => new ProfileActivityData { ClientStartedTimestamp = clientStartedTimestamp, LastActive = timeUtil.GetTimeStamp() },
+            key => new ProfileActivityData
+            {
+                ClientStartedTimestamp = clientStartedTimestamp,
+                LastActive = timeUtil.GetTimeStamp(),
+                LastKeepAlive = timeUtil.GetTimeStamp(),
+            },
             // On Update value, client was started before but crashed or user restarted
             (key, existingValue) =>
             {
                 existingValue.ClientStartedTimestamp = clientStartedTimestamp;
                 existingValue.LastActive = timeUtil.GetTimeStamp();
+                existingValue.LastKeepAlive = timeUtil.GetTimeStamp();
                 existingValue.RaidData = null;
                 return existingValue;
             }
@@ -36,6 +47,16 @@ public class ProfileActivityService(TimeUtil timeUtil)
     public bool ContainsActiveProfile(MongoId sessionId)
     {
         return _activeProfiles.ContainsKey(sessionId);
+    }
+
+    /// <summary>
+    ///     Get when the profile last made a request
+    /// </summary>
+    /// <param name="sessionId">Profile id to check for</param>
+    /// <returns>Unix timestamp, null when the profile has not been seen since the server started</returns>
+    public long? GetLastActive(MongoId sessionId)
+    {
+        return _activeProfiles.TryGetValue(sessionId, out var profileActivity) ? profileActivity.LastActive : null;
     }
 
     /// <summary>
@@ -119,6 +140,71 @@ public class ProfileActivityService(TimeUtil timeUtil)
         {
             currentActiveProfile.LastActive = timeUtil.GetTimeStamp();
         }
+    }
+
+    /// <summary>
+    ///     Add the time since the previous keepalive to the account's connected time
+    /// </summary>
+    /// <param name="sessionId"> Profile that sent the keepalive </param>
+    public void AddKeepAlive(MongoId sessionId)
+    {
+        // Server was restarted while the client stayed open
+        if (!ContainsActiveProfile(sessionId))
+        {
+            AddActiveProfile(sessionId, timeUtil.GetTimeStamp());
+        }
+
+        if (!_activeProfiles.TryGetValue(sessionId, out var currentActiveProfile))
+        {
+            return;
+        }
+
+        lock (currentActiveProfile)
+        {
+            var now = timeUtil.GetTimeStamp();
+            var gap = now - currentActiveProfile.LastKeepAlive;
+            if (gap <= MaxConnectedGapSeconds && saveServer.ProfileExists(sessionId))
+            {
+                AddConnectedTime(saveServer.GetProfile(sessionId), gap);
+            }
+
+            currentActiveProfile.LastKeepAlive = now;
+        }
+    }
+
+    private static void AddConnectedTime(SptProfile profile, long seconds)
+    {
+        if (profile.ProfileInfo is null)
+        {
+            return;
+        }
+
+        // Older profiles start from the value the server sent before this was tracked
+        var total = profile.ProfileInfo.TotalInGame ?? profile.CharacterData?.PmcData?.Stats?.Eft?.TotalInGameTime ?? 0;
+        profile.ProfileInfo.TotalInGame = total + seconds;
+    }
+
+    /// <summary>
+    ///     Flag the profile as in a raid or back out of one
+    /// </summary>
+    /// <param name="sessionId"> Profile to update </param>
+    /// <param name="inRaid"> True when a raid starts, false when it ends </param>
+    public void SetInRaid(MongoId sessionId, bool inRaid)
+    {
+        if (_activeProfiles.TryGetValue(sessionId, out var currentActiveProfile))
+        {
+            currentActiveProfile.InRaid = inRaid;
+        }
+    }
+
+    /// <summary>
+    ///     Check whether the profile is in a raid. A client that crashed mid raid stays flagged until its next raid ends
+    /// </summary>
+    /// <param name="sessionId"> Profile to check </param>
+    /// <returns> True between the raid start and end requests </returns>
+    public bool IsInRaid(MongoId sessionId)
+    {
+        return _activeProfiles.TryGetValue(sessionId, out var currentActiveProfile) && currentActiveProfile.InRaid;
     }
 
     public IReadOnlyList<ProfileActiveClientMods> GetProfileActiveClientMods(MongoId sessionId)

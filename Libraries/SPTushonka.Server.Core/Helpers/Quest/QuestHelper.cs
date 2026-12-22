@@ -37,6 +37,7 @@ public class QuestHelper(
     SeasonalEventService seasonalEventService,
     MailSendService mailSendService,
     QuestConfig questConfig,
+    GlobalTable globalTable,
     ICloner cloner
 )
 {
@@ -148,7 +149,6 @@ public class QuestHelper(
     /// <returns>true if standing is high enough to fulfill quest requirement</returns>
     public bool TraderStandingRequirementCheck(QuestCondition questProperties, PmcData profile)
     {
-        var requiredLoyaltyLevel = Convert.ToInt32(questProperties.Value);
         if (
             !profile.TradersInfo!.TryGetValue(
                 questProperties.Target!.IsItem ? questProperties.Target.Item! : questProperties.Target.List!.FirstOrDefault()!,
@@ -159,7 +159,7 @@ public class QuestHelper(
             logger.Error(serverLocalisationService.GetText("quest-unable_to_find_trader_in_profile", questProperties.Target));
         }
 
-        return CompareAvailableForValues(trader?.Standing ?? 1, requiredLoyaltyLevel, questProperties.CompareMethod!);
+        return CompareAvailableForValues(trader?.Standing ?? 1, questProperties.Value ?? 0, questProperties.CompareMethod!);
     }
 
     /// <summary>
@@ -690,6 +690,15 @@ public class QuestHelper(
         // Create a dialog message for completing the quest.
         var quest = GetQuestFromDb(failRequest.QuestId, pmcData);
 
+        // The client's own QuestFail request never sends the flag, so only an explicit false keeps the items
+        if (quest is not null && failRequest.RemoveExcessItems != false)
+        {
+            foreach (var itemId in GetUnneededQuestItems(pmcData, [quest]))
+            {
+                pmcData.RemoveItem(itemId, sessionId, updatedOutput);
+            }
+        }
+
         // Merge all daily/weekly/scav daily quests into one array and look for the matching quest by id
         var matchingRepeatableQuest = pmcData
             .RepeatableQuests!.SelectMany(repeatableType => repeatableType.ActiveQuests!)
@@ -712,6 +721,55 @@ public class QuestHelper(
         }
 
         updatedOutput.ProfileChanges[sessionId].Quests!.AddRange(FailedUnlocked(failRequest.QuestId, sessionId));
+    }
+
+    /// <summary>
+    ///     Get the quest items in the quest stashes that failed quests asked for and no running quest still needs
+    /// </summary>
+    /// <param name="pmcData">Player profile</param>
+    /// <param name="failedQuests">Quests that failed</param>
+    /// <returns>Ids of the quest items to remove</returns>
+    public List<MongoId> GetUnneededQuestItems(PmcData pmcData, IReadOnlyCollection<Models.Eft.Common.Tables.Quest> failedQuests)
+    {
+        var failedIds = failedQuests.Select(quest => quest.Id).ToHashSet();
+        var stillNeeded = pmcData
+            .Quests!.Where(quest => !failedIds.Contains(quest.QId) && StartedOrAvailToFinish.Contains(quest.Status))
+            .SelectMany(quest => GetQuestItemTargets(GetQuestFromDb(quest.QId, pmcData)))
+            .ToHashSet();
+
+        // Some quests ask for notes, which are not quest items and stay with the player
+        var unneeded = failedQuests
+            .SelectMany(GetQuestItemTargets)
+            .Where(tpl => !stillNeeded.Contains(tpl) && templateTable.Items.GetValueOrDefault(tpl)?.Properties?.QuestItem == true)
+            .ToHashSet();
+        if (unneeded.Count == 0)
+        {
+            return [];
+        }
+
+        var questStashIds = new HashSet<string?>
+        {
+            pmcData.Inventory!.QuestRaidItems?.ToString(),
+            pmcData.Inventory.QuestStashItems?.ToString(),
+        };
+
+        return pmcData
+            .Inventory.Items!.Where(item => questStashIds.Contains(item.ParentId) && unneeded.Contains(item.Template))
+            .Select(item => item.Id)
+            .ToList();
+    }
+
+    /// <summary>
+    ///     Get the items a quest's find, hand over and leave item conditions ask for
+    /// </summary>
+    /// <param name="quest">Quest to read</param>
+    /// <returns>Item templates the quest asks for</returns>
+    protected static IEnumerable<MongoId> GetQuestItemTargets(Models.Eft.Common.Tables.Quest? quest)
+    {
+        return (quest?.Conditions.AvailableForFinish ?? [])
+            .Where(condition => condition.ConditionType is "FindItem" or "HandoverItem" or "LeaveItemAtLocation")
+            .SelectMany(condition => condition.Target?.IsItem == true ? [condition.Target.Item!] : condition.Target?.List ?? [])
+            .Select(tpl => new MongoId(tpl));
     }
 
     /// <summary>
@@ -1003,7 +1061,7 @@ public class QuestHelper(
         var completedQuestId = request.QuestId;
 
         // Keep a copy of player quest statuses from their profile (Must be gathered prior to applyQuestReward() & failQuests())
-        var clientQuestsClone = cloner.Clone(GetClientQuests(sessionId));
+        var clientQuestsClone = GetClientQuests(sessionId);
 
         const QuestStatusEnum newQuestState = QuestStatusEnum.Success;
         UpdateQuestState(pmcData, newQuestState, completedQuestId);
@@ -1035,8 +1093,11 @@ public class QuestHelper(
                 activeRepeatable.Id == completedQuestId
             );
             if (repeatableQuest is not null)
-            // Need to remove redundant scav quest object as its no longer necessary, is tracked in pmc profile
             {
+                var counter = globalTable.Configuration.SkillsSettings.Charisma.Counters.RepeatableQuestCompleteCount;
+                profileHelper.AddSkillPointsToPlayer(pmcData, SkillTypes.Charisma, counter.Points / counter.Divisor, true);
+
+                // Need to remove redundant scav quest object as its no longer necessary, is tracked in pmc profile
                 if (repeatableQuest.Side == "Scav")
                 {
                     RemoveQuestFromScavProfile(sessionId, repeatableQuest.Id);
@@ -1145,7 +1206,17 @@ public class QuestHelper(
                         : conditionToFulfil.Target.Item == null ? null
                         : [conditionToFulfil.Target.Item]
                     ) ?? [];
-                var prerequisiteQuest = profile.Quests!.FirstOrDefault(profileQuest => questIdsToFulfil.Contains(profileQuest.QId));
+                // Matching against the strings would convert every profile quest id to a new string
+                List<MongoId> prerequisiteIds = [];
+                foreach (var questIdToFulfil in questIdsToFulfil)
+                {
+                    if (questIdToFulfil.TryParseMongoId(out var prerequisiteId))
+                    {
+                        prerequisiteIds.Add(prerequisiteId);
+                    }
+                }
+
+                var prerequisiteQuest = profile.Quests!.FirstOrDefault(profileQuest => prerequisiteIds.Contains(profileQuest.QId));
 
                 if (prerequisiteQuest is null)
                 {
@@ -1155,7 +1226,10 @@ public class QuestHelper(
 
                 // Prereq does not have its status requirement fulfilled
                 // Some bsg status ids are strings, MUST convert to number before doing includes check
-                if (!conditionToFulfil.Status!.Contains(prerequisiteQuest.Status))
+                if (
+                    !conditionToFulfil.Status!.Contains(prerequisiteQuest.Status)
+                    && !StaysOpenAfterPrerequisite(profile, quest.Id, conditionToFulfil, prerequisiteQuest)
+                )
                 {
                     haveCompletedPreviousQuest = false;
                     break;
@@ -1207,7 +1281,46 @@ public class QuestHelper(
             }
         }
 
-        return UpdateQuestsForGameEdition(cloner.Clone(questsToShowPlayer)!, profile.Info!.GameVersion!);
+        return UpdateQuestsForGameEdition(CopyForClient(questsToShowPlayer), profile.Info!.GameVersion!);
+    }
+
+    /// <summary>
+    ///     Check whether a quest that opened once another quest was accepted stays on offer after that other quest is done
+    /// </summary>
+    /// <param name="profile">Player profile</param>
+    /// <param name="questId">Quest that may already be open</param>
+    /// <param name="condition">Start condition on the other quest</param>
+    /// <param name="prerequisiteQuest">State of the other quest</param>
+    /// <returns>True when the quest stays on offer</returns>
+    protected static bool StaysOpenAfterPrerequisite(
+        PmcData profile,
+        MongoId questId,
+        QuestCondition condition,
+        QuestStatus prerequisiteQuest
+    )
+    {
+        return prerequisiteQuest.Status is QuestStatusEnum.AvailableForFinish or QuestStatusEnum.Success
+            && condition.Status!.Contains(QuestStatusEnum.Started)
+            && profile.Quests!.Exists(quest => quest.QId == questId && quest.Status == QuestStatusEnum.AvailableForStart);
+    }
+
+    /// <summary>
+    ///     Copy quests so the caller can change their status and rewards without touching the database.
+    ///     Everything below the top level, such as conditions and text, stays shared with the database and must be treated as read only.
+    /// </summary>
+    /// <param name="quests">Database quests</param>
+    /// <returns>Shallow copies with their own rewards dictionary</returns>
+    protected static List<Models.Eft.Common.Tables.Quest> CopyForClient(List<Models.Eft.Common.Tables.Quest> quests)
+    {
+        var copies = new List<Models.Eft.Common.Tables.Quest>(quests.Count);
+        foreach (var quest in quests)
+        {
+            var copy = RecordCopier.Copy(quest)!;
+            copy.Rewards = quest.Rewards is null ? null : new(quest.Rewards);
+            copies.Add(copy);
+        }
+
+        return copies;
     }
 
     /// <summary>
@@ -1259,8 +1372,12 @@ public class QuestHelper(
                     return false;
                 }
 
-                // Quest already exists in profile and is failed, skip
-                if (pmcProfile.Quests!.Any(profileQuest => profileQuest.QId == quest.Id && profileQuest.Status == QuestStatusEnum.Fail))
+                // Quest is already finished or failed, skip
+                if (
+                    pmcProfile.Quests!.Any(profileQuest =>
+                        profileQuest.QId == quest.Id && profileQuest.Status is QuestStatusEnum.Success or QuestStatusEnum.Fail
+                    )
+                )
                 {
                     return false;
                 }
@@ -1376,6 +1493,31 @@ public class QuestHelper(
             questRewards,
             timeUtil.GetHoursAsSeconds((int)GetMailItemRedeemTimeHoursForProfile(pmcData))
         );
+    }
+
+    /// <summary>
+    ///     Store quests that open some time after the accepted quest as waiting in the profile
+    /// </summary>
+    /// <param name="pmcData">Player profile to update</param>
+    /// <param name="openedQuests">Quests the accepted quest opened</param>
+    /// <param name="acceptedQuestId">Quest just accepted</param>
+    /// <returns>States of the quests that now wait</returns>
+    public List<QuestStatus> StoreWaitingQuests(PmcData pmcData, List<Models.Eft.Common.Tables.Quest> openedQuests, MongoId acceptedQuestId)
+    {
+        List<Models.Eft.Common.Tables.Quest> newQuests = [];
+        foreach (var openedQuest in openedQuests)
+        {
+            if (!pmcData.Quests!.Exists(quest => quest.QId == openedQuest.Id))
+            {
+                // Opened quests only keep their level condition. The wait time is in the database
+                newQuests.Add(templateTable.Quests[openedQuest.Id]);
+            }
+        }
+
+        var storedQuests = pmcData.Quests!.Count;
+        AddTimeLockedQuestsToProfile(pmcData, newQuests, acceptedQuestId);
+
+        return pmcData.Quests[storedQuests..];
     }
 
     /// <summary>

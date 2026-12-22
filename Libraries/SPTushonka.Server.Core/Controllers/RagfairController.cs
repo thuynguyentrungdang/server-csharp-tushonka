@@ -352,13 +352,15 @@ public class RagfairController(
 
             // Get the average offer price, excluding barter offers
             var average = GetAveragePriceFromOffers(offers, minMax, ignoreTraderOffers);
-
-            return new GetItemPriceResult
+            if (average >= 0)
             {
-                Avg = Math.Round(average),
-                Min = minMax.Min,
-                Max = minMax.Max,
-            };
+                return new GetItemPriceResult
+                {
+                    Avg = Math.Round(average),
+                    Min = minMax.Min,
+                    Max = minMax.Max,
+                };
+            }
         }
 
         // No offers listed, get price from live ragfair price list prices.json
@@ -367,6 +369,12 @@ public class RagfairController(
         if (!fleaPrices.TryGetValue(getPriceRequest.TemplateId, out var tplPrice))
         {
             tplPrice = handbookHelper.GetTemplatePrice(getPriceRequest.TemplateId);
+        }
+
+        // Check for and apply item price modifer if it exists in config
+        if (ragfairConfig.Dynamic.ItemPriceMultiplier.TryGetValue(getPriceRequest.TemplateId, out var itemPriceModifer))
+        {
+            tplPrice *= itemPriceModifer;
         }
 
         return new GetItemPriceResult
@@ -395,21 +403,12 @@ public class RagfairController(
                 continue;
             }
 
-            // Figure out how many items the requirementsCost is applying to, and what the per-item price is
-            var offerItemCount = offer.SellInOnePiece.GetValueOrDefault(false) ? offer.Items.First().Upd?.StackObjectsCount ?? 1 : 1;
-            var perItemPrice = offer.RequirementsCost / offerItemCount;
-
             // Handle min/max calculations based on the per-item price
-            if (perItemPrice < minMax.Min)
-            {
-                minMax.Min = perItemPrice.Value;
-            }
-            else if (perItemPrice > minMax.Max)
-            {
-                minMax.Max = perItemPrice.Value;
-            }
+            var perItemPrice = offer.RequirementsCost.Value;
+            minMax.Min = Math.Min(minMax.Min, perItemPrice);
+            minMax.Max = Math.Max(minMax.Max, perItemPrice);
 
-            sum += perItemPrice.Value;
+            sum += perItemPrice;
             totalOfferCount++;
         }
 
@@ -435,13 +434,21 @@ public class RagfairController(
 
         if (!IsValidPlayerOfferRequest(offerRequest))
         {
-            return httpResponseUtil.AppendErrorToOutput(output, "Unable to add offer, check server for error");
+            return httpResponseUtil.AppendErrorToOutput(
+                output,
+                "Unable to add offer, check server for error",
+                BackendErrorCodes.UnknownRagfairError
+            );
         }
 
         var typeOfOffer = GetOfferType(offerRequest);
         if (typeOfOffer == FleaOfferType.UNKNOWN)
         {
-            return httpResponseUtil.AppendErrorToOutput(output, $"Unknown offer type: {typeOfOffer}, cannot list item on flea");
+            return httpResponseUtil.AppendErrorToOutput(
+                output,
+                $"Unknown offer type: {typeOfOffer}, cannot list item on flea",
+                BackendErrorCodes.UnknownRagfairError
+            );
         }
 
         switch (typeOfOffer)
@@ -454,7 +461,11 @@ public class RagfairController(
                 return CreatePackOffer(sessionID, offerRequest, fullProfile, output);
             case FleaOfferType.UNKNOWN:
             default:
-                return httpResponseUtil.AppendErrorToOutput(output, $"Unknown offer type: {typeOfOffer}, cannot list item on flea");
+                return httpResponseUtil.AppendErrorToOutput(
+                    output,
+                    $"Unknown offer type: {typeOfOffer}, cannot list item on flea",
+                    BackendErrorCodes.UnknownRagfairError
+                );
         }
     }
 
@@ -544,7 +555,7 @@ public class RagfairController(
         var result = GetItemsToListOnFleaFromInventory(pmcData, offerRequest.Items);
         if (result.Items is null || !string.IsNullOrEmpty(result.ErrorMessage))
         {
-            httpResponseUtil.AppendErrorToOutput(output, result.ErrorMessage);
+            return httpResponseUtil.AppendErrorToOutput(output, result.ErrorMessage, BackendErrorCodes.UnknownRagfairError);
         }
 
         // Total count of items summed using their individual stack counts
@@ -554,6 +565,7 @@ public class RagfairController(
         // e.g. 2 ammo items each with stackObjectCount = 3, will result in 1 stack of 6
         var firstInventoryItem = inventoryItems.FirstOrDefault();
         firstInventoryItem.Upd ??= new Upd();
+        var originalStackCount = firstInventoryItem.Upd.StackObjectsCount;
         firstInventoryItem.Upd.StackObjectsCount = stackCountTotal;
 
         // Average offer price for single item (or whole weapon)
@@ -566,18 +578,11 @@ public class RagfairController(
         // This is the item that will be listed on flea, has merged stackObjectCount
         var rootOfferItem = offer.Items.First(x => x.Id == firstOfferItemId);
 
-        // Check for and apply item price modifer if it exists in config
-        var averageOfferPrice = averages.Avg;
-        if (ragfairConfig.Dynamic.ItemPriceMultiplier.TryGetValue(rootOfferItem.Template, out var itemPriceModifer))
-        {
-            averageOfferPrice *= itemPriceModifer;
-        }
-
         // Get average of item+children quality
         var qualityMultiplier = itemHelper.GetItemQualityModifierForItems(offer.Items, true);
 
         // Multiply single item price by quality
-        averageOfferPrice *= qualityMultiplier;
+        var averageOfferPrice = averages.Avg * qualityMultiplier;
 
         // Get price player listed items for in roubles
         var playerListedPriceInRub = CalculateRequirementsPriceInRub(offerRequest.Requirements);
@@ -602,6 +607,9 @@ public class RagfairController(
             );
             if (taxFeeChargeFailed)
             {
+                ragfairOfferService.RemoveOfferById(offer.Id);
+                firstInventoryItem.Upd.StackObjectsCount = originalStackCount;
+
                 return output;
             }
         }
@@ -647,7 +655,7 @@ public class RagfairController(
         var result = GetItemsToListOnFleaFromInventory(pmcData, offerRequest.Items);
         if (result.Items is null || !string.IsNullOrEmpty(result.ErrorMessage))
         {
-            httpResponseUtil.AppendErrorToOutput(output, result.ErrorMessage);
+            return httpResponseUtil.AppendErrorToOutput(output, result.ErrorMessage, BackendErrorCodes.UnknownRagfairError);
         }
 
         // Total count of items summed using their stack counts
@@ -657,6 +665,7 @@ public class RagfairController(
         // e.g. 2 ammo items, stackObjectCount = 3 for each, will result in 1 stack of 6
         var firstInventoryItem = firstInventoryItemAndChildren.FirstOrDefault();
         firstInventoryItem.Upd ??= new Upd();
+        var originalStackCount = firstInventoryItem.Upd.StackObjectsCount;
         firstInventoryItem.Upd.StackObjectsCount = stackCountTotal;
 
         // Single price for an item
@@ -669,12 +678,6 @@ public class RagfairController(
 
         // This is the item that will be listed on flea, has merged stackObjectCount
         var newRootOfferItem = offer.Items[0]; // TODO: add logic like single/multi offers to find root item
-
-        // Check for and apply item price modifer if it exists in config
-        if (ragfairConfig.Dynamic.ItemPriceMultiplier.TryGetValue(newRootOfferItem.Template, out var itemPriceModifer))
-        {
-            singleItemPrice *= itemPriceModifer;
-        }
 
         // Get average of item+children quality
         var qualityMultiplier = itemHelper.GetItemQualityModifierForItems(offer.Items, true);
@@ -709,6 +712,9 @@ public class RagfairController(
             );
             if (taxFeeChargeFailed)
             {
+                ragfairOfferService.RemoveOfferById(offer.Id);
+                firstInventoryItem.Upd.StackObjectsCount = originalStackCount;
+
                 return output;
             }
         }
@@ -749,7 +755,7 @@ public class RagfairController(
         var inventoryItemsToSell = GetItemsToListOnFleaFromInventory(pmcData, offerRequest.Items);
         if (inventoryItemsToSell.Items is null || !string.IsNullOrEmpty(inventoryItemsToSell.ErrorMessage))
         {
-            return httpResponseUtil.AppendErrorToOutput(output, inventoryItemsToSell.ErrorMessage);
+            return httpResponseUtil.AppendErrorToOutput(output, inventoryItemsToSell.ErrorMessage, BackendErrorCodes.UnknownRagfairError);
         }
 
         var firstItemToSell = inventoryItemsToSell.Items.FirstOrDefault().FirstOrDefault();
@@ -781,14 +787,6 @@ public class RagfairController(
         {
             averageOfferPriceSingleItem = ragfairPriceService.GetPresetPriceByChildren(offer.Items);
         }
-        else
-        {
-            // Check for and apply item price modifer if it exists in config
-            if (ragfairConfig.Dynamic.ItemPriceMultiplier.TryGetValue(offerRootItem.Template, out var itemPriceModifer))
-            {
-                averageOfferPriceSingleItem *= itemPriceModifer;
-            }
-        }
 
         // Multiply single item price by quality
         // Target price is adjusted to match quality of player item to create better comparison
@@ -817,6 +815,8 @@ public class RagfairController(
             );
             if (taxFeeChargeFailed)
             {
+                ragfairOfferService.RemoveOfferById(offer.Id);
+
                 return output;
             }
         }
@@ -880,7 +880,13 @@ public class RagfairController(
         paymentService.PayMoney(pmcData, buyTradeRequest, sessionId, output);
         if (output.Warnings.Count > 0)
         {
-            httpResponseUtil.AppendErrorToOutput(output, localisationService.GetText("ragfair-unable_to_pay_commission_fee", tax));
+            // The payment error would make the client reload the profile
+            output.Warnings.Clear();
+            httpResponseUtil.AppendErrorToOutput(
+                output,
+                localisationService.GetText("ragfair-unable_to_pay_commission_fee", tax),
+                BackendErrorCodes.UnknownRagfairError
+            );
             return true; // Fee failed
         }
 
@@ -1023,7 +1029,11 @@ public class RagfairController(
         {
             logger.Error(localisationService.GetText("ragfair-offer_not_found_in_profile", new { offerId, profileId = sessionId }));
 
-            return httpResponseUtil.AppendErrorToOutput(output, localisationService.GetText("ragfair-offer_not_found_in_profile_short"));
+            return httpResponseUtil.AppendErrorToOutput(
+                output,
+                localisationService.GetText("ragfair-offer_not_found_in_profile_short"),
+                BackendErrorCodes.OfferNotFound
+            );
         }
 
         // Only reduce time to end if time remaining is greater than what we would set it to
@@ -1065,7 +1075,11 @@ public class RagfairController(
         if (playerOfferIndex == -1)
         {
             logger.Warning(localisationService.GetText("ragfair-offer_not_found_in_profile", new { offerId = extendRequest.OfferId }));
-            return httpResponseUtil.AppendErrorToOutput(output, localisationService.GetText("ragfair-offer_not_found_in_profile_short"));
+            return httpResponseUtil.AppendErrorToOutput(
+                output,
+                localisationService.GetText("ragfair-offer_not_found_in_profile_short"),
+                BackendErrorCodes.OfferNotFound
+            );
         }
 
         var playerOffer = playerOffers[playerOfferIndex];
@@ -1073,26 +1087,26 @@ public class RagfairController(
         // MOD: Pay flea market fee
         if (ragfairConfig.Sell.Fees)
         {
-            var count = 1;
-            var sellInOncePiece = playerOffer.SellInOnePiece.GetValueOrDefault(false);
-            if (!sellInOncePiece)
-            {
-                count = (int)playerOffer.Items.Sum(offerItem => offerItem.Upd?.StackObjectsCount ?? 0);
-            }
-
-            var tax = ragfairTaxService.CalculateTax(
-                playerOffer.Items.First(),
-                pmcData,
-                playerOffer.RequirementsCost.Value,
-                count,
-                sellInOncePiece
+            // Charge what the client's renew window shows. It prices the items still for sale per hour added
+            var percentPerHour = globalTable.Configuration.RagFair.RenewPricePerHour / 100d;
+            var fee = Math.Round(
+                ((playerOffer.ItemsCost ?? 0) + (playerOffer.RequirementsCost ?? 0))
+                    * playerOffer.Quantity
+                    * percentPerHour
+                    * (extendRequest.RenewalTime ?? 0)
             );
 
-            var request = CreateBuyTradeRequestObject(CurrencyType.RUB, tax, pmcData.Id.Value);
+            var request = CreateBuyTradeRequestObject(CurrencyType.RUB, fee, pmcData.Id.Value);
             paymentService.PayMoney(pmcData, request, sessionId, output);
             if (output.Warnings.Count > 0)
             {
-                return httpResponseUtil.AppendErrorToOutput(output, localisationService.GetText("ragfair-unable_to_pay_commission_fee"));
+                // The payment error would make the client reload the profile
+                output.Warnings.Clear();
+                return httpResponseUtil.AppendErrorToOutput(
+                    output,
+                    localisationService.GetText("ragfair-unable_to_pay_commission_fee", fee),
+                    BackendErrorCodes.UnknownRagfairError
+                );
             }
         }
 

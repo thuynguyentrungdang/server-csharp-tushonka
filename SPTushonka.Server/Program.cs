@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Security.Authentication;
 using System.Text;
-using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 using SPTarkov.Common.Extensions;
 using SPTarkov.Common.Logger;
@@ -179,8 +178,13 @@ public static class Program
     {
         Console.OutputEncoding = Encoding.UTF8;
 
-        var configuration = await ConfigLoader.Initialize(_earlyLogger!, startupCancellation.Token);
+        var configuration = await ConfigLoader.Initialize(true, _earlyLogger!, startupCancellation.Token);
         var earlyServiceProvider = ProgramHelpers.CreateEarlySptProvider(loggerFactory, configuration, ProgramStatics.MODS());
+
+        if (!ProgramStatics.DEBUG())
+        {
+            earlyServiceProvider.GetRequiredService<DatabaseImporter>().VerifyShippedFiles();
+        }
 
         List<SptMod> loadedMods = [];
 
@@ -213,14 +217,8 @@ public static class Program
         var cancellationToken = startupCancellation.Token;
         var dbImporter = earlyServiceProvider.GetRequiredService<DatabaseImporter>();
 
-        var shouldVerify = !ProgramStatics.DEBUG();
-        if (shouldVerify)
-        {
-            await dbImporter.LoadHashesAsync(cancellationToken);
-        }
-
         var tables =
-            await dbImporter.LoadDatabaseAsync(shouldVerify, cancellationToken)
+            await dbImporter.LoadDatabaseAsync(cancellationToken)
             ?? throw new NullReferenceException("Failed to import database tables.");
 
         // Create web builder and logger
@@ -245,15 +243,7 @@ public static class Program
         // Configure Kestrel WS options and Handle fallback requests
         ConfigureWebApp(app);
 
-        // Handle edge cases where reverse proxies might pass X-Forwarded-For, use this as the actual IP address
-        var forwardedHeadersOptions = new ForwardedHeadersOptions
-        {
-            ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
-            ForwardLimit = null,
-        };
-        forwardedHeadersOptions.KnownIPNetworks.Clear();
-        forwardedHeadersOptions.KnownProxies.Clear();
-        app.UseForwardedHeaders(forwardedHeadersOptions);
+        app.ApplyConfigPresetsBeforeModsLoad();
 
         await app.Services.RunPreSptLoadCallbacks(_earlyLogger!, cancellationToken);
 
@@ -268,6 +258,7 @@ public static class Program
 
     private static void ConfigureWebApp(WebApplication app)
     {
+        app.UseSptForwardedHeaders();
         app.UseWebSockets();
 
         app.UseMiddleware<SptLoggerMiddleware>();

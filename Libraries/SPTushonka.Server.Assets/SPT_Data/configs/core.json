@@ -20,8 +20,7 @@
       "5a7828548dc32e5a9c28b516",
       "674fe9a75e51f1c47c04ec23"
     ],
-    "removeModItemsFromProfile": false,
-    "removeInvalidTradersFromProfile": false,
+    "purgeDisabledModdedContent": false,
     "fixProfileBreakingInventoryItemIssues": false,
     "renamePreRaidLocales": true
   },
@@ -297,6 +296,7 @@
   },
   "features": {
     "compressProfile": true,
+    "hideLauncherProfiles": false,
     "chatbotFeatures": {
       "sptFriendGiftsEnabled": true,
       "commandoFeatures": {

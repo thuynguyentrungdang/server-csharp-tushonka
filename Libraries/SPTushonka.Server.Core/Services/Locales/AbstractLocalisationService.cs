@@ -1,6 +1,7 @@
 using System.Collections.Frozen;
 using SPTarkov.Common.Extensions;
 using SPTarkov.Common.Models.Logging;
+using SPTarkov.Server.Core.Models.Common;
 using SPTarkov.Server.Core.Utils.Json;
 
 namespace SPTarkov.Server.Core.Services.Locales;
@@ -15,14 +16,29 @@ public abstract class AbstractLocalisationService<T>(ISptLogger<T> logger, Local
     private const string DefaultLocale = "en";
     private readonly FrozenDictionary<string, string> _localeFallbacks = localeService.GetLocaleFallbacks().ToFrozenDictionary();
 
+    private readonly Lock _loadLock = new();
+
     protected abstract void LoadLocales();
+
+    private void EnsureLocalesLoaded()
+    {
+        if (LocalesHydrated)
+        {
+            return;
+        }
+
+        lock (_loadLock)
+        {
+            if (!LocalesHydrated)
+            {
+                LoadLocales();
+            }
+        }
+    }
 
     public void SetServerLocaleByKey(string locale)
     {
-        if (!LocalesHydrated)
-        {
-            LoadLocales();
-        }
+        EnsureLocalesLoaded();
 
         if (LoadedLocales.ContainsKey(locale))
         {
@@ -78,30 +94,17 @@ public abstract class AbstractLocalisationService<T>(ISptLogger<T> logger, Local
     /// <returns> Generic collection of keys </returns>
     public IEnumerable<string> GetLocaleKeys()
     {
-        if (!LocalesHydrated)
-        {
-            LoadLocales();
-        }
+        EnsureLocalesLoaded();
 
         return LoadedLocales["en"].Value?.Keys ?? Enumerable.Empty<string>();
     }
 
     public string GetLocalisedValue(string key)
     {
-        if (!LocalesHydrated)
-        {
-            LoadLocales();
-        }
-
-        // get loaded locales for set key
-        if (!LoadedLocales.TryGetValue(ServerLocale, out var locales))
-        {
-            // if we are unable to get the "loadedLocales" for the set locale, return the key
-            return key;
-        }
+        EnsureLocalesLoaded();
 
         // searching through loaded locales for given key
-        if (!locales.Value.TryGetValue(key, out var value))
+        if (!LoadedLocales.TryGetValue(ServerLocale, out var locales) || !locales.Value.TryGetValue(key, out var value))
         {
             // if the key is not found in loaded locales
             // check if the key is found in the default locale
@@ -124,6 +127,11 @@ public abstract class AbstractLocalisationService<T>(ISptLogger<T> logger, Local
         if (args == null)
         {
             return rawLocalizedString;
+        }
+
+        if (args is MongoId or IConvertible)
+        {
+            return rawLocalizedString.Replace("%s", args.ToString());
         }
 
         var typeProperties = args.GetType().GetProperties();
